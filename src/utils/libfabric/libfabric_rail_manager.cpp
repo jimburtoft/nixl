@@ -273,6 +273,24 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
     NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
+    // Same-host reads on CUDA hosts: libfabric's shm provider moves a large descriptor faster
+    // than the EFA device (NVLink peer-to-peer), but completes several times fewer small
+    // descriptors per second. Reads below this size are posted on a second, shm-disabled
+    // endpoint per rail. 0 keeps every read on the default path.
+    // NOTE: corresponding env var is NIXL_LIBFABRIC_SHM_READ_THRESHOLD
+    size_t shm_read_threshold =
+        (runtime_ == FI_HMEM_CUDA) ? NIXL_LIBFABRIC_DEFAULT_SHM_READ_THRESHOLD : 0;
+    LibfabricUtils::getCustomIntParam(custom_params, "shm_read_threshold", shm_read_threshold);
+    if (shm_read_threshold > 0) {
+        size_t opened = 0;
+        for (auto &rail : rails_) {
+            opened += rail->openEfaOnlyEndpoint(shm_read_threshold) ? 1 : 0;
+        }
+        NIXL_INFO << "shm read threshold: " << shm_read_threshold
+                  << " bytes, EFA-only read endpoint on " << opened << "/" << rails_.size()
+                  << " rails";
+    }
+
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
     // finally choose appropriate rail selection policy:

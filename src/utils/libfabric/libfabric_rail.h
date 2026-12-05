@@ -430,6 +430,20 @@ public:
     nixlLibfabricRail &
     operator=(nixlLibfabricRail &&) = delete;
 
+    /**
+     * @brief Open a second data endpoint on this rail with libfabric's shm provider disabled.
+     *
+     * The endpoint shares this rail's domain, CQ and AV, so memory registrations, fi_addr_t
+     * values and completion processing are unchanged. Reads shorter than below_size are posted
+     * on it, which keeps them on the EFA device even when the peer is on the same host.
+     * Same-host shm moves a large descriptor faster than EFA (NVLink peer-to-peer for CUDA), but
+     * completes far fewer small descriptors per second than the EFA device does.
+     *
+     * @return true if the endpoint was opened
+     */
+    bool
+    openEfaOnlyEndpoint(size_t below_size);
+
     /** Explicit cleanup method for proper resource ordering */
     void
     cleanup();
@@ -663,6 +677,18 @@ private:
     //  - Keep it innermost: never run completion handling or callbacks while holding it,
     //    they take other locks and may re-enter (e.g. postRecv from a recv completion).
     mutable std::mutex ep_mutex_;
+
+    // Optional second data endpoint with shm disabled (see openEfaOnlyEndpoint()). Shares the
+    // domain, CQ and AV above, and is serialized by ep_mutex_ like the primary endpoint.
+    struct fid_ep *efa_only_endpoint_ = nullptr;
+    size_t efa_only_below_size_ = 0;
+
+    /** Endpoint to post a read of this length on. */
+    struct fid_ep *
+    readEndpointFor(size_t length) const {
+        return (efa_only_endpoint_ && length < efa_only_below_size_) ? efa_only_endpoint_ :
+                                                                       endpoint;
+    }
 
     // Lock-free MPSC ring: main thread pushes, PT pops and posts
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;

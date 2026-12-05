@@ -40,6 +40,8 @@
 // Long timeouts block in poll(), preventing message processing. EFA uses hardware completions.
 #define NIXL_LIBFABRIC_CQ_SREAD_TIMEOUT_MS 10
 #define NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD (128 * 1024) // 128KB
+// Reads below this size skip libfabric's shm provider on CUDA hosts (see shm_read_threshold)
+#define NIXL_LIBFABRIC_DEFAULT_SHM_READ_THRESHOLD (256 * 1024) // 256KB
 #define LF_EP_NAME_MAX_LEN 56
 #define NIXL_LIBFABRC_DEFAULT_POST_QUEUE_SIZE (32 * 1024) // 32K MPSC entries
 

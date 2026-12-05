@@ -702,6 +702,67 @@ nixlLibfabricRail::~nixlLibfabricRail() {
 }
 
 bool
+nixlLibfabricRail::openEfaOnlyEndpoint(size_t below_size) {
+    if (efa_only_endpoint_ || below_size == 0 || provider_name != "efa" || !domain || !cq || !av) {
+        return false;
+    }
+    // Before libfabric 2.8, disabling shm on one endpoint (FI_OPT_SHARED_MEMORY_PERMITTED) also
+    // closes the shm AV, CQ and domain that the rail's primary endpoint shares, which moves all
+    // of the rail's same-host traffic off shm (ofiwg/libfabric 6ca4364a73).
+    if (FI_VERSION_LT(fi_version(), FI_VERSION(2, 8))) {
+        NIXL_DEBUG << "Rail " << rail_id << ": libfabric API " << FI_MAJOR(fi_version()) << "."
+                   << FI_MINOR(fi_version())
+                   << " < 2.8, not opening an EFA-only read endpoint (shm_read_threshold ignored)";
+        return false;
+    }
+
+    struct fid_ep *ep = nullptr;
+    int ret = fi_endpoint(domain, info, &ep, NULL);
+    if (ret) {
+        NIXL_WARN << "fi_endpoint for EFA-only endpoint failed on rail " << rail_id << ": "
+                  << fi_strerror(-ret);
+        return false;
+    }
+
+    const auto fail = [&](const char *what) {
+        NIXL_WARN << what << " failed for EFA-only endpoint on rail " << rail_id << ": "
+                  << fi_strerror(-ret) << "; same-host reads stay on the default path";
+        fi_close(&ep->fid);
+        return false;
+    };
+
+    // Completions arrive on the rail's CQ with the request context, as for the primary endpoint.
+    // NIXL posts no receives on this endpoint; FI_RECV is bound because the EFA provider uses
+    // its receive path internally (handshake and read-response packets).
+    if ((ret = fi_ep_bind(ep, &cq->fid, FI_TRANSMIT | FI_RECV))) {
+        return fail("fi_ep_bind cq");
+    }
+    // The shared AV makes the fi_addr_t values the rail already holds valid on this endpoint.
+    if ((ret = fi_ep_bind(ep, &av->fid, 0))) {
+        return fail("fi_ep_bind av");
+    }
+    const bool shared_memory_permitted = false;
+    if ((ret = fi_setopt(&ep->fid,
+                         FI_OPT_ENDPOINT,
+                         FI_OPT_SHARED_MEMORY_PERMITTED,
+                         &shared_memory_permitted,
+                         sizeof(shared_memory_permitted)))) {
+        return fail("fi_setopt FI_OPT_SHARED_MEMORY_PERMITTED");
+    }
+    size_t rnr_retry = 7; // EFA_RNR_INFINITE_RETRY, as on the primary endpoint
+    fi_setopt(&ep->fid, FI_OPT_ENDPOINT, FI_OPT_EFA_RNR_RETRY, &rnr_retry, sizeof(rnr_retry));
+    if ((ret = fi_enable(ep))) {
+        return fail("fi_enable");
+    }
+
+    efa_only_endpoint_ = ep;
+    efa_only_below_size_ = below_size;
+    NIXL_DEBUG << "Rail " << rail_id << ": reads below " << below_size
+               << " bytes use an EFA-only endpoint (shm disabled)";
+    return true;
+}
+
+bool
 nixlLibfabricRail::isProperlyInitialized() const {
     return (cq != nullptr && endpoint != nullptr && domain != nullptr);
 }
@@ -710,7 +771,15 @@ void
 nixlLibfabricRail::cleanup() {
     NIXL_TRACE << "Starting cleanup for rail " << rail_id;
 
-    // STEP 1: Close endpoint first to stop any new operations
+    // STEP 1: Close endpoints first to stop any new operations
+    if (efa_only_endpoint_) {
+        int ret = fi_close(&efa_only_endpoint_->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close EFA-only endpoint failed for rail " << rail_id << ": "
+                      << fi_strerror(-ret);
+        }
+        efa_only_endpoint_ = nullptr;
+    }
     if (endpoint) {
         NIXL_TRACE << "Closing endpoint for rail " << rail_id;
         int ret = fi_close(&endpoint->fid);
@@ -1475,7 +1544,7 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.context = &pr.req->ctx;
 
                 const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-                ret = fi_readmsg(endpoint, &msg, pr.fi_flags);
+                ret = fi_readmsg(readEndpointFor(pr.length), &msg, pr.fi_flags);
             }
 
             if (ret == -FI_EAGAIN) {
@@ -1630,7 +1699,7 @@ nixlLibfabricRail::postRead(void *local_buffer,
         // Libfabric fi_read call
         {
             const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-            ret = fi_read(endpoint,
+            ret = fi_read(readEndpointFor(length),
                           local_buffer,
                           length,
                           local_desc,
